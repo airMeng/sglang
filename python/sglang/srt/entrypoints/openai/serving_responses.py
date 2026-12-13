@@ -83,6 +83,7 @@ from sglang.srt.entrypoints.openai.protocol import (
 )
 from sglang.srt.entrypoints.openai.responses_adapters import (
     SYSTEM_BLOCK_LABEL,
+    USER_MESSAGE_LABEL,
     custom_tool_description,
     custom_tool_names,
     custom_tool_parameters,
@@ -1578,6 +1579,21 @@ class OpenAIServingResponses(OpenAIServingChat):
             chat_tools and self.tool_call_parser and request.tool_choice != "none"
         )
 
+    def _can_emit_tool_calls(
+        self, request: ResponsesRequest, chat_tools: list[Tool]
+    ) -> bool:
+        """Whether the response can report a call at all: under `none`, or with an
+        empty callable set, every message is the final answer, so holding the
+        stream to label its phase only delays the client."""
+        if request.effective_tool_choice() == "none":
+            return False
+        loaded = request._tool_state.chat_tools
+        if loaded is not None and not loaded:
+            return False
+        return self._tool_call_parsing_enabled(
+            request, chat_tools
+        ) or self._uses_required_tool_json(request, chat_tools)
+
     @staticmethod
     def _tool_parsing_active(request: ResponsesRequest, chat_tools: list) -> bool:
         return bool(
@@ -2104,12 +2120,30 @@ class OpenAIServingResponses(OpenAIServingChat):
             ],
         }
 
+    @staticmethod
+    def _replayed_tool_name(
+        message: dict, tool_call_parser: Optional[str], flatten_namespace_names: bool
+    ) -> Any:
+        """The name a namespaced call is replayed under: Muse's dotted form, the
+        flat name a generic renderer was offered, or the public name, which a
+        native renderer maps to its own wire form."""
+        name = message.get("name")
+        namespace = message.get("namespace")
+        if not namespace:
+            return name
+        if tool_call_parser == "muse":
+            return f"{namespace}.{name}"
+        if flatten_namespace_names:
+            return flat_namespace_tool_name(namespace, name)
+        return name
+
     @classmethod
     def _normalize_response_message_for_chat(
         cls,
         message: Any,
         *,
         tool_call_parser: Optional[str] = None,
+        flatten_namespace_names: bool = False,
         keep_media: bool = True,
     ) -> Any:
         """Convert one Responses-API input item to a chat-completions message."""
@@ -2145,21 +2179,15 @@ class OpenAIServingResponses(OpenAIServingChat):
                 raw = orjson.dumps(raw).decode("utf-8")
             else:
                 raw = "{}"
-            name = message.get("name")
-            if message.get("namespace"):
-                if tool_call_parser == "muse":
-                    name = f"{message['namespace']}.{name}"
-                else:
-                    name = flat_namespace_tool_name(message["namespace"], name)
+            name = cls._replayed_tool_name(
+                message, tool_call_parser, flatten_namespace_names
+            )
             return cls._chat_tool_call_message(message, name, raw)
         if msg_type == "custom_tool_call":
             # Replay through the same single-string shim the tool was offered as.
-            name = message.get("name")
-            if message.get("namespace"):
-                if tool_call_parser == "muse":
-                    name = f"{message['namespace']}.{name}"
-                else:
-                    name = flat_namespace_tool_name(message["namespace"], name)
+            name = cls._replayed_tool_name(
+                message, tool_call_parser, flatten_namespace_names
+            )
             return cls._chat_tool_call_message(
                 message,
                 name,
@@ -2329,6 +2357,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             normalized = self._normalize_response_message_for_chat(
                 input_item,
                 tool_call_parser=self.tool_call_parser,
+                # A native renderer declares namespace members in its own wire
+                # form, so only a generic one is offered the flat joined name.
+                flatten_namespace_names=not self.native_tool_loading,
                 keep_media=self.tokenizer_manager.model_config.is_multimodal,
             )
             if normalized is not None:
@@ -2345,6 +2376,13 @@ class OpenAIServingResponses(OpenAIServingChat):
         if self.supports_inline_system:
             return messages
 
+        def _as_parts(content: Any) -> list:
+            if isinstance(content, list):
+                return list(content)
+            if isinstance(content, str) and content:
+                return [{"type": "text", "text": content}]
+            return []
+
         def _merge_user_contents(first: Any, second: Any) -> Any:
             if first is None or first == "":
                 return second
@@ -2352,15 +2390,22 @@ class OpenAIServingResponses(OpenAIServingChat):
                 return first
             if isinstance(first, str) and isinstance(second, str):
                 return f"{first}\n\n{second}"
-
-            def _as_parts(c: Any) -> list:
-                if isinstance(c, list):
-                    return list(c)
-                if isinstance(c, str) and c:
-                    return [{"type": "text", "text": c}]
-                return []
-
             return _as_parts(first) + _as_parts(second)
+
+        def _append_user_message(instructions: Any, user_content: Any) -> Any:
+            """Fold the user message after an instruction block, marked so the two
+            still read as separate parts of one turn."""
+            if instructions is None or instructions == "":
+                return user_content
+            if user_content is None or user_content == "":
+                return instructions
+            if isinstance(instructions, str) and isinstance(user_content, str):
+                return f"{instructions}\n\n{USER_MESSAGE_LABEL}\n{user_content}"
+            return (
+                _as_parts(instructions)
+                + [{"type": "text", "text": USER_MESSAGE_LABEL}]
+                + _as_parts(user_content)
+            )
 
         # Most chat templates expect a single leading ``system`` message;
         # coalesce the ``instructions`` + ``developer`` entries that precede the
@@ -2394,7 +2439,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                 if other_msgs:
                     content = m.get("content")
                     if id(m) in explicit_system_ids:
-                        content = label_instruction_content(content, SYSTEM_BLOCK_LABEL)
+                        content = label_instruction_content(
+                            content, SYSTEM_BLOCK_LABEL, part_type="text"
+                        )
                     pending_instructions.append(content)
                     continue
                 content = m.get("content")
@@ -2435,7 +2482,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     other_msgs.append(
                         {
                             **m,
-                            "content": _merge_user_contents(combined, m.get("content")),
+                            "content": _append_user_message(combined, m.get("content")),
                         }
                     )
                     continue
@@ -2863,9 +2910,7 @@ class OpenAIServingResponses(OpenAIServingChat):
     ) -> AsyncGenerator[str, None]:
         pending: list[dict] = []
         chat_tools = self._response_tools_to_chat_tools(request)
-        can_call_tools = self._tool_call_parsing_enabled(
-            request, chat_tools
-        ) or self._uses_required_tool_json(request, chat_tools)
+        can_call_tools = self._can_emit_tool_calls(request, chat_tools)
         async for event in self._responses_stream_generator_non_harmony(
             request,
             sampling_params,
